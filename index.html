@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Placement Assistant</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 32px auto; padding: 0 16px; }
+  form { display: flex; gap: 8px; }
+  input { flex: 1; padding: 10px; }
+  button { padding: 10px 18px; }
+  .card { border: 1px solid #ccc; border-radius: 8px; padding: 12px; margin-top: 12px; white-space: pre-wrap; }
+  small { color: #555; display: block; margin-top: 8px; }
+</style>
+</head>
+<body>
+<h2>Smart Placement &amp; Internship Cell Assistant</h2>
+<form id="f">
+  <input id="q" placeholder="Ask a question (include your student ID if needed)" required>
+  <button id="b">Ask</button>
+</form>
+<div id="log"></div>
+<script>
+const f = document.getElementById("f"), q = document.getElementById("q"),
+      b = document.getElementById("b"), out = document.getElementById("log");
+function add(parent, tag, text) {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  parent.appendChild(el);
+  return el;
+}
+f.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const query = q.value.trim();
+  if (!query) return;
+  b.disabled = true;
+  const card = document.createElement("div");
+  card.className = "card";
+  out.prepend(card);
+  add(card, "strong", query);
+  const wait = add(card, "div", "Thinking...");
+  try {
+    const r = await fetch("/api/query", {method: "POST",
+      headers: {"Content-Type": "application/json"}, body: JSON.stringify({query})});
+    const d = await r.json();
+    wait.textContent = d.answer || d.error;
+    if (d.source) add(card, "small", "Source: " + d.source);
+    if (d.confidence_or_reasoning) add(card, "small", d.confidence_or_reasoning);
+  } catch (err) {
+    wait.textContent = "Request failed: " + err.message;
+  }
+  b.disabled = false;
+  q.value = "";
+});
+</script>
+</body>
+</html>
