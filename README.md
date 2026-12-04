@@ -10,10 +10,14 @@
 - Evaluation: `python eval.py --csv qna.csv`
 - Web demo: `python app.py`, then open http://127.0.0.1:8000
 
+## RAG switch
+Off by default (all documents are sent). For a large dataset run `$env:USE_RAG = "true"`, or change the default in `run.py`. To turn it off: `$env:USE_RAG = "false"`.
+
 ## Files
 | File | Role |
 |---|---|
 | run.py | Agent: loads docs and tools, tool-calling loop, builds source, CLI |
+| rag.py | Keyword retrieval used when USE_RAG is on |
 | llm.py | Gemini REST client with retries |
 | app.py | Local web server |
 | middleware.py | Request checks and logging |

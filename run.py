@@ -2,23 +2,35 @@
 
 Usage: python run.py --queries queries.json --out results.json
 
-Full-context grounded tool-calling agent: all policy docs go into the system prompt,
+Grounded tool-calling agent: all policy docs go into the system prompt (or retrieved chunks if USE_RAG),
 tools are auto-discovered from tools_stub.py, and the model must finish with submit_answer.
 """
 import argparse
 import inspect
 import json
-import re
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
 
 import llm
+import rag
 
 ROOT = Path(__file__).resolve().parent
 DOCS_DIR = ROOT / "docs"
 MAX_STEPS = 8
 MAX_DOC_CHARS = 120_000
+# RAG switch: False = send every document (small dataset). True = retrieve only matching chunks (big dataset).
+# Change the default here, or set the USE_RAG environment variable to "true" or "false".
+USE_RAG = os.environ.get("USE_RAG", "false").strip().lower() == "true"
+TOP_K = 5
+
+SEARCH = {
+    "name": "search_policies",
+    "description": "Search the policy documents for more text. Use it when the excerpts shown do not cover the "
+                   "question, including after a tool result raises a new policy point.",
+    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+}
 
 # Hand-written descriptions (what each tool takes and is for). No policy facts here.
 TOOL_DOCS = {
@@ -78,9 +90,10 @@ TOOLS
 
 MIXED QUERIES
 - Call the tools, then apply the policy that the result triggers, and compare the numbers explicitly.
-- For "can this student sit for this company", check both the student and the drive: general eligibility, company cut-off, drive status, and the one-offer tier rule against any offer held.
+- For "can this student sit for this company", check the student first. If they already fail general eligibility, that settles it: no drive lookup is needed. Otherwise also check the drive: company cut-off, drive status, and the one-offer tier rule against any offer held.
+- Use check_application_status only when the question is about the status of an application or registration.
 - If a drive's tier is empty or null, work it out from the FIXED pay in the tool result using the CTC definition and tier documents, and say the Placement Cell makes the final call when the breakup is unclear.
-- For withdrawal, use the time left before the drive from the tool result, and any earlier late withdrawals if shown, to pick the matching penalty. If something needed is not shown, say what it depends on.
+- For withdrawal, use the time left before the drive from the tool result, and any earlier late withdrawals if shown, to pick the matching penalty. If something needed is not shown (such as earlier late withdrawals), state the outcome for each possible case and say what it depends on.
 
 AMBIGUITY
 - If a required ID or company name is missing, or readings differ materially, ask ONE clarifying question (status=clarify). Never invent an ID.
@@ -89,25 +102,23 @@ AMBIGUITY
 
 FINISH
 - Always finish with submit_answer. Answer concisely and directly, including the key numbers.
+- Include the directly linked condition from the same policy that the student needs next (a follow-on deadline or consequence).
+- Write the answer as plain sentences in one short paragraph: no markdown, bullet points or line breaks.
 - docs_used: the smallest set of documents the answer actually relies on. If tool results alone answer the question (for example they already state the reasons or status), leave it empty.
+- A personal lookup such as "am I eligible?" that the tool result answers with its own reasons needs no document.
+- When a document is needed, cite the one specific to the point that decides the answer, not a general one that only mentions it.
 - Call only the tools the answer needs."""
 
 
-def load_docs(query):
+def load_docs():
     docs = {p.name: p.read_text(encoding="utf-8-sig").strip() for p in sorted(DOCS_DIR.glob("*.txt"))}
     if not docs:
         raise SystemExit(f"No .txt files found in {DOCS_DIR}")
-    if sum(map(len, docs.values())) <= MAX_DOC_CHARS:
-        return docs
-    # Fallback for a much larger corpus: keep the documents sharing most words with the query.
-    words = set(re.findall(r"\w+", query.lower()))
-    ranked = sorted(docs, key=lambda n: -len(words & set(re.findall(r"\w+", docs[n].lower()))))
-    picked, size = {}, 0
-    for name in ranked:
-        if size + len(docs[name]) <= MAX_DOC_CHARS:
-            picked[name] = docs[name]
-            size += len(docs[name])
-    return picked
+    return docs
+
+
+def format_docs(docs):
+    return "\n\n".join(f"=== {n} ===\n{t}" for n, t in docs.items())
 
 
 def load_tools():
@@ -165,11 +176,17 @@ def build_source(status, docs_used, docs, tools_ran):
 
 
 def answer_query(query, tools):
-    docs = load_docs(query)
-    doc_text = "\n\n".join(f"=== {n} ===\n{t}" for n, t in docs.items())
+    all_docs = load_docs()
+    # Very large document sets use retrieval even if the switch is off.
+    use_rag = USE_RAG or sum(map(len, all_docs.values())) > MAX_DOC_CHARS
+    docs = rag.search(all_docs, query, TOP_K) if use_rag else all_docs  # what the model can see and cite
     system = (f"{RULES}\n\nToday is {datetime.now():%A, %d %B %Y, %H:%M}.\n\n"
-              f"POLICY DOCUMENTS\n{doc_text}")
+              f"POLICY DOCUMENTS\n{format_docs(docs)}")
     declarations = [declare(n, f) for n, f in tools.items()] + [SUBMIT]
+    if use_rag:
+        system += ("\n\nOnly retrieved excerpts are shown above. Call search_policies for anything missing "
+                   "before saying it is not covered; its results count as policy documents.")
+        declarations.append(SEARCH)
     contents = [{"role": "user", "parts": [{"text": query}]}]
     tools_ran, log = [], []
 
@@ -208,6 +225,13 @@ def answer_query(query, tools):
             name, args = call["name"], call.get("args") or {}
             if name == "submit_answer":
                 result = {"error": "Not accepted yet: read the tool results, then call submit_answer again."}
+            elif name == "search_policies" and use_rag:
+                found = rag.search(all_docs, str(args.get("query", "")), TOP_K)
+                for doc, text in found.items():
+                    if text not in docs.get(doc, ""):
+                        docs[doc] = f"{docs.get(doc, '')}\n{text}".strip()
+                result = format_docs(found) or "No matching policy text."
+                log.append(f"search_policies({json.dumps(args)})")  # retrieval, so not listed as a tool source
             else:
                 result, ok = run_tool(tools, name, args)
                 if ok:
@@ -223,7 +247,11 @@ def answer_query(query, tools):
             "source": "none", "confidence_or_reasoning": "No final answer within the step limit. " + "; ".join(log)}
 
 
-def answer_all(queries):
+def save(path, results):
+    Path(path).write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def answer_all(queries, out=None):
     llm.api_key()
     tools = load_tools()
     results = []
@@ -234,6 +262,8 @@ def answer_all(queries):
             results.append({"query": q, "answer": "Sorry, this query could not be processed.",
                             "source": "none", "confidence_or_reasoning": f"Runtime error: {e}"})
         print(f"[{i}/{len(queries)}] {results[-1]['source']}", file=sys.stderr)
+        if out:
+            save(out, results)  # saved after every query, so partial output is never lost
     return results
 
 
@@ -243,8 +273,7 @@ def main():
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     queries = json.loads(Path(args.queries).read_text(encoding="utf-8-sig"))
-    results = answer_all(queries)
-    Path(args.out).write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    save(args.out, answer_all(queries, args.out))
 
 
 if __name__ == "__main__":

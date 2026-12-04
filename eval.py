@@ -68,7 +68,7 @@ def main():
     a_col = find_column(columns, "expected", "answer")
     s_col = find_column(columns, "source")
 
-    results = run.answer_all([r[q_col] for r in rows])
+    results = run.answer_all([r[q_col] for r in rows], "eval_answers.json")
     report = []
     for row, res in zip(rows, results):
         try:

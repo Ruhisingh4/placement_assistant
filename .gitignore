@@ -2,3 +2,6 @@
 __pycache__/
 results.json
 eval_report.json
+eval_answers.json
+t.json
+t_out.json

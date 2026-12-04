@@ -1,51 +1,50 @@
-# Smart Placement & Internship Cell Assistant — Write-up
+# Smart Placement & Internship Cell Assistant: Write-up
 
-## Architecture: full-context grounded tool-calling agent
-`query → LLM (all 14 policy docs in system prompt + auto-discovered tools) → tool calls (0..n) → submit_answer → source built by code → JSON`
+## What I built
+An agent that answers placement questions using the college's policy files and the functions in `tools_stub.py`.
 
-LLM: Gemini (`gemini-3.5-flash`, override with `GEMINI_MODEL`) over REST. Files: `run.py` (agent + required CLI), `llm.py` (API client), `eval.py`; optional web demo: `app.py` → `middleware.py` (input checks, logging) → `controller.py` → `run.py`, with `index.html`.
+`question -> Gemini (14 policy files + list of tools) -> tool calls if needed -> final answer -> JSON`
 
-**Why this design?**
-- **No RAG index.** The 14 docs are short, so putting all of them in the prompt costs little and removes the biggest RAG failure: the retriever missing the right chunk. Mixed queries often need two or three docs at once (for example, drive status + withdrawal + one-offer tier policy). A keyword top-k retriever switches on automatically only if the docs grow past about 120k characters.
-- **Agent with tool calling, not routing rules.** We don't know ahead of time which queries need docs, tools or both, so the LLM decides. Mixed queries work naturally: call the tool, read the result, then apply the policy that result triggers.
-- **Tools are auto-discovered** from `tools_stub.py` with `inspect` (name, signature, type hints, docstring). The examiner's copy works unchanged, and every call goes through their real functions, so it gets logged.
-- **Tool descriptions written by hand.** The stubs have no docstrings, so `TOOL_DOCS` tells the LLM what each tool takes (student ID / **company name** / ticket ID) and what it is for. One example: `check_eligibility` is general eligibility, not per-company eligibility; company cut-off and tier come from `check_drive_status`.
-- **Question vs action.** "Can I register for X?" only calls read-only checks. "Register me for X" calls `register_for_drive`, which validates everything itself. This keeps the logged tool calls clean.
-- **Why not fine-tuning?** Policies change and tool values are live. Fine-tuning can't call tools, gives no source to cite, and there isn't enough data or time for it.
+I used `gemini-3.5-flash-lite`, with `gemini-3.5-flash` as a fallback if it is busy or over quota. The main logic is in `run.py`, the API call is in `llm.py`, and `eval.py` does the testing. I also added a small web page (`app.py`) so it can be tried from a browser or Postman.
 
-## Hallucination control
-1. The system prompt says to use only facts from the docs or tool outputs, with no general knowledge.
-2. A `no_answer` status lets the model refuse. False-premise and trick queries return `source: "none"`.
-3. **Sources are set by code, not by the LLM.** Cited doc names are checked against real file names, and tools are taken from the actual execution log. A made-up citation can't reach the output.
-4. Tool errors and "not found" results are reported honestly instead of being filled in.
-5. Temperature is 0, and the reasoning field lists every tool call with its arguments so it can be audited.
+## Why I designed it this way
+- **I didn't use RAG or a vector database.** There are only 14 short files, so I give the model all of them. This way it can't miss the right paragraph. For a large collection I added a switch (`USE_RAG`, off by default) that sends only the best-matching chunks using keyword search (`rag.py`); it also turns on by itself for very large files. It does not use a vector database.
+- **I let the model choose the tools** instead of writing if-else rules, because I can't predict how students will phrase things. It can also read a tool result and then apply the matching policy.
+- **Tools are picked up automatically** from `tools_stub.py`, so the examiner's copy works without changes. I wrote a short description for each one.
+- **I didn't fine-tune a model.** Student data keeps changing, and a fine-tuned model can't fetch it or show where an answer came from.
 
-## Ambiguity handling (policy)
-- **Missing ID or materially different readings:** ask one clarifying question (`status=clarify`, `source=none`). IDs are never invented.
-- **Action tools** (register, withdraw, raise ticket) are tagged `[ACTION]` and never run on an assumption. A direct registration goes straight to `register_for_drive`, which validates itself; a withdrawal answer states the penalty from the hours left and the withdrawal rules. A conditional request is checked with read-only tools first.
-- **Low-risk lookups with an obvious reading:** answer, but start with `Assumption: …` (`status=assumed`). It never guesses silently.
+## Stopping made-up answers
+- The model may only use the policy files and tool results, with temperature set to 0.
+- If the answer isn't there, it says so and the source is `none`.
+- My code, not the model, writes the `source` field, using only real file names and tools that actually ran.
+- If a student, drive or ticket isn't found, it says that plainly.
 
-## Evaluation (ways to evaluate)
-| Method | What it measures |
-|---|---|
-| LLM-as-judge vs `qna.csv` (**implemented**, `eval.py`) | Semantic correctness: CORRECT / PARTIAL / WRONG |
-| Token F1 / exact match (**implemented**) | Cheap lexical overlap, no LLM needed |
-| Source-type accuracy (**implemented**) | doc / tool / mixed / none routing |
-| Tool-call accuracy from the stub's log | Right function and right arguments, no unneeded action calls |
-| Abstention precision/recall on trick queries | Hallucination rate |
-| Clarification rate on ambiguous queries | Asks instead of guessing |
-| Faithfulness check (every number in the answer appears in the docs or tool output) | Groundedness |
-| Human review / latency / cost per query | UX and production readiness |
+## Unclear questions
+- If the student ID or company is missing, it asks for it.
+- If the meaning is fairly obvious and nothing gets changed, it answers and starts with "Assumption:".
+- It registers, withdraws or raises a ticket only when clearly asked to. "Can I register?" only checks.
 
-Run: `python eval.py --csv qna.csv` (report saved to `eval_report.json`).
+## How I tested it
+Ways to evaluate this kind of app include using an LLM as a judge, comparing sources, word overlap (token F1), exact match, checking tool-call logs, testing trick and unclear questions, measuring speed, and human review. I implemented the first four in `eval.py`.
 
-**Results so far:** a 4-query smoke test with a temporary fake stub behaved as expected (doc, mixed with null tier, trick, ambiguous). The real `tools_stub.py` tools load and run; the full eval on `qna.csv` has **not completed yet** (API key rejected).
+**Baseline results on the 17 practice questions:**
 
-## Known limitations
-- Behaviour depends on the LLM following the prompt. A weaker model may over-clarify or under-clarify.
-- The doc citation is per file, not per sentence. The bot doesn't remember earlier turns, so a clarifying question ends the turn.
-- Action tools really execute (against the mocks). In production there should be a confirm step before register or withdraw.
-- Company lookup ignores case but needs the full name, so "Zenith" alone is not found.
-- The stub keeps no history of late withdrawals, so first (warning) versus second (debarment) cannot be confirmed from tools.
-- A drive with tier = null (BrightPay) is derived from fixed CTC using the docs, but the final tier is the Placement Cell's call, and the answer says so.
-- Retrieval is keyword-based if the docs grow. A larger corpus would need embeddings and reranking.
+| Correct | Partly correct | Wrong | Sources matched | Token F1 | Exact match |
+|---|---|---|---|---|---|
+| 15 | 2 | 0 | 14/17 | 0.415 | 0 |
+
+- The two partly correct answers (PPO and offer letter) each left out a related detail.
+- In the three source mismatches, the right sources were there along with extra ones.
+- Exact match and F1 are low mainly because my answers are full sentences.
+- Based on these results, I tightened the instructions given to the model.
+
+I also wrote 8 questions of my own (`my_tests.json`), and they returned the expected sources and conclusions.
+
+## Limitations
+- The judge is the same model as the assistant, so it may grade generously.
+- The free API quota can slow it down or make a question fail if both models are unavailable. The fallback model may word answers differently.
+- It doesn't remember earlier messages.
+- Actions happen straight away, without asking "are you sure?".
+- The mock data doesn't record past late withdrawals, so it can't tell a first offence from a second.
+- Company names need to be typed in full.
+- For BrightPay, the tier is worked out from fixed pay, but the Placement Cell has the final say.
